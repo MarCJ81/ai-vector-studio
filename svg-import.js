@@ -870,7 +870,7 @@
         maxColors: colorCount,
         usedColors: colorCount,
         supersample: 1,
-        digits: 2,
+        digits: x.digits || 2,
         speckle: 0,
         denoise: 0,
         removedSpecks: 0,

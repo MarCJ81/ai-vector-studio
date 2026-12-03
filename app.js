@@ -569,7 +569,8 @@
 
       var ms = Date.now() - AI.started;
       var result = SvgImport.toResult(prep.parsed, {
-        ms: ms, chars: (res.text || '').length, modelMs: res.elapsed, removedGray: prep.removedGray
+        ms: ms, chars: (res.text || '').length, modelMs: res.elapsed, removedGray: prep.removedGray,
+        digits: Number(st.digits)
       });
       var lossless = SvgImport.isLossless(prep.parsed);
       var display = lossless
@@ -632,6 +633,32 @@
       if (stopBtn) stopBtn.hidden = true;
       progress(false);
     }
+  }
+
+  /** AI 결과의 내보내기만 다시 만든다 — CMYK·좌표 자릿수를 바꿔도 GPU를 다시 부르지 않는다 */
+  function rebuildAiExports() {
+    if (!S.result) return;
+    var st = S.settings;
+    var digits = Math.max(0, Math.min(3, Number(st.digits) || 2));
+    S.result.stats.digits = digits;
+    S.out.eps = C.buildEPS(S.result, { cmyk: st.cmyk, title: 'vector artwork', digits: digits });
+    S.out.pdf = C.buildPDF(S.result, { cmyk: st.cmyk, title: 'vector artwork', digits: digits });
+    S.out.ai = S.out.pdf;
+    if (S.ai && S.ai.lossless) {
+      var raw = SvgImport.buildSvg(S.ai.parsed, { title: 'vector artwork' });
+      S.out.svg = raw;
+      applySvgOptimize();
+      if (S.optStats && S.optStats.saved <= 0) {
+        S.out.svg = raw;
+        S.optStats = { before: raw.length, after: raw.length, saved: 0, savedPct: 0, layers: S.result.layers.length, merged: 0 };
+      }
+    } else if (S.ai) {
+      S.out.svg = S.ai.svg;
+    }
+    renderVector();
+    renderStats();
+    renderSizes();
+    updateFileInfo();
   }
 
   /* ── AI 연결 테스트 ─────────────────────────────────── */
@@ -1291,10 +1318,16 @@
       b.addEventListener('click', function () {
         S.settings.digits = Number(b.dataset.digits);
         document.querySelectorAll('#digitSeg button').forEach(function (x) { x.classList.toggle('is-on', x === b); });
-        save(); schedule();
+        save();
+        if (isAi() && S.result) { rebuildAiExports(); return; }
+        schedule();
       });
     });
-    $('cmyk').addEventListener('change', function (e) { S.settings.cmyk = e.target.checked; save(); schedule(0); });
+    $('cmyk').addEventListener('change', function (e) {
+      S.settings.cmyk = e.target.checked; save();
+      if (isAi() && S.result) { rebuildAiExports(); return; }
+      schedule(0);
+    });
     var optBox = $('optSvg');
     if (optBox) {
       optBox.addEventListener('change', function (e) {
