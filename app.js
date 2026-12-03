@@ -473,7 +473,7 @@
     if (c.code === 'cors' || c.code === 'unreachable') {
       detail = provider === 'space'
         ? tr('HF Space에 닿지 못했습니다. 네트워크와 Space 상태를 확인하고, 새 탭에서 Space를 열어 직접 변환해 보세요.')
-        : tr('브라우저가 서버를 부를 수 없습니다. vLLM 0.32부터 CORS 기본값이 닫혀 있으니 --allowed-origins에 이 페이지 출처를 넣고, 주소·포트를 확인하세요.');
+        : tr('브라우저가 이 페이지에서 내 PC 주소(127.0.0.1)로의 직접 호출을 막았거나 CORS가 닫혀 있습니다. ① cloudflared https 주소를 넣거나 ② 이 앱을 http://127.0.0.1:8000 에서 열어 쓰세요. vLLM을 직접 부를 때는 --allowed-origins도 필요합니다.');
     } else if (c.code === 'auth') {
       detail = tr('API 키가 거부되었습니다. 키를 확인하거나 비워 두세요.');
     } else if (c.code === 'timeout') {
