@@ -49,7 +49,9 @@
     speckle: 0, simplify: 0.5, denoise: 0.8, cornerThreshold: 60, lengthThreshold: 1.6,
     supersample: 1, bgMode: 'edges', bgTol: 30,
     maxSide: 1200, digits: 2, cmyk: false, optSvg: true,
-    viewMode: 'side', zoom: 'fit', showPaths: false, plainBg: false
+    viewMode: 'side', zoom: 'fit', showPaths: false, plainBg: false,
+    engine: 'vtracer', aiProvider: 'space', aiUrl: '', aiModel: '',
+    aiTemp: 0.1, aiRemoveGray: true
   };
 
   var S = {
@@ -63,6 +65,18 @@
     busy: false,
     timer: null,
     lastRun: 0
+  };
+
+  /* AI 모드 상태 — 결과와 진행 상황은 화면 밖으로 내보내지 않는다. */
+  var AI = {
+    running: false,
+    controller: null,
+    timer: null,
+    started: 0,
+    chars: 0,
+    key: '',            // 저장하지 않음(메모리만)
+    last: null,         // { svg, parsed, lossless, via, ms, modelMs, chars, warnings }
+    error: null
   };
 
   /* ── 테마 · 투명도 설정 ─────────────────────────────── */
@@ -147,7 +161,21 @@
     }
     updateFileInfo();
     applyZoom();
-    schedule(0);
+    if (isAi()) {
+      // AI 모드는 GPU를 쓰는 수동 실행이다. 새 이미지를 넣으면 이전 결과를 지우고 기다린다.
+      S.ai = null;
+      S.result = null;
+      S.out = { svg: '', eps: '', ai: '', pdf: '' };
+      AI.last = null;
+      var vh = $('vecHolder');
+      if (vh) vh.innerHTML = '';
+      $('overlayLayer').innerHTML = '';
+      clearStats();
+      aiStatus(tr('이미지를 넣었습니다. AI로 벡터화를 누르세요.'), '');
+      updateFileInfo();
+    } else {
+      schedule(0);
+    }
   }
 
   function slug(s) {
@@ -190,10 +218,12 @@
   /* ── 파이프라인 ────────────────────────────────────── */
   function schedule(delay) {
     clearTimeout(S.timer);
+    if (isAi()) return;                 // AI는 버튼으로만 실행한다(GPU·대기열 보호)
     S.timer = setTimeout(run, delay == null ? 200 : delay);
   }
 
   function run() {
+    if (isAi()) return;
     if (!S.source || S.busy) return;
     S.busy = true;
     setStatus('분석 중', 'run');
@@ -266,7 +296,15 @@
      ③ 좌표 자릿수 정리 ④ 공백 압축만 한다. 실패하면 원본을 그대로 쓴다. */
   function applySvgOptimize() {
     if (!S.result) return null;
-    var raw = C.buildSVG(S.result, { title: 'vector artwork' });
+    // AI 원본에 그라데이션·글자·스트로크가 섮여 있으면 재조립하지 않는다(모양 보존 우선)
+    if (S.result.engine === 'unlimited-svg' && S.ai && !S.ai.lossless) {
+      S.out.svg = S.ai.svg;
+      S.optStats = null;
+      return null;
+    }
+    var raw = (S.result.engine === 'unlimited-svg' && S.ai)
+      ? SvgImport.buildSvg(S.ai.parsed, { title: 'vector artwork' })
+      : C.buildSVG(S.result, { title: 'vector artwork' });
     var O = window.SvgOptimize;
     var note = $('optSvgNote');
     if (!O || S.settings.optSvg === false) {
@@ -301,7 +339,340 @@
     return r;
   }
 
-  /* ── 렌더링 ────────────────────────────────────────── */
+  /* ==========================================================
+     AI 엔진 — Unlimited-SVG (GPU 서버 / HF Space)
+     ========================================================== */
+  function isAi() { return S.settings.engine === 'ai'; }
+
+  function aiStatus(text, kind) {
+    var el = $('aiStatus');
+    if (!el) return;
+    el.textContent = text;
+    el.className = 'ai-status' + (kind ? ' is-' + kind : '');
+  }
+
+  function aiStatusHtml(html, kind) {
+    var el = $('aiStatus');
+    if (!el) return;
+    el.innerHTML = html;
+    el.className = 'ai-status' + (kind ? ' is-' + kind : '');
+  }
+
+  function clearStats() {
+    ['stAnchors', 'stPaths', 'stSize', 'stColors', 'stReduction', 'stTime'].forEach(function (id) {
+      var el = $(id);
+      if (el) el.textContent = '–';
+    });
+    var eb = $('engineBadge');
+    if (eb) { eb.textContent = tr('AI 대기 중'); eb.className = 'engine-badge'; }
+    var pal = $('palette');
+    if (pal) pal.innerHTML = '';
+    var pal2 = $('palette2');
+    if (pal2) pal2.innerHTML = '';
+    renderSizes();
+  }
+
+  function setEngine(mode, opts) {
+    var m = mode === 'ai' ? 'ai' : 'vtracer';
+    var o = opts || {};
+    S.settings.engine = m;
+    if (!o.noSave) save();
+
+    var seg = $('engineSeg');
+    if (seg) {
+      Array.prototype.forEach.call(seg.querySelectorAll('button'), function (b) {
+        var on = b.dataset.engine === m;
+        b.classList.toggle('is-on', on);
+        b.setAttribute('aria-checked', on ? 'true' : 'false');
+      });
+    }
+    var vt = $('vtOptions'), ai = $('aiPanel');
+    if (vt) vt.hidden = m === 'ai';
+    if (ai) ai.hidden = m !== 'ai';
+    var nE = $('numExport'), nF = $('numFile');
+    if (nE) nE.textContent = m === 'ai' ? '06' : '07';
+    if (nF) nF.textContent = m === 'ai' ? '07' : '08';
+
+    var hint = $('engineHint');
+    if (hint) {
+      hint.textContent = m === 'ai'
+        ? tr('이미지는 연결한 GPU 서버로 보내져 레이어 구조로 다시 그려집니다. 6.67GB 모델이라 브라우저 단독 실행은 안 됩니다.')
+        : tr('이미지는 브라우저 밖으로 나가지 않고 1초 안에 끝납니다. 모양을 따라 그리는 정밀 변환.');
+    }
+
+    if (m === 'ai') {
+      clearTimeout(S.timer);
+      S.busy = false;
+      progress(false);
+      if (!o.keepResult) {
+        S.ai = null;
+        S.result = null;
+        S.out = { svg: '', eps: '', ai: '', pdf: '' };
+        AI.last = null;
+        var vh = $('vecHolder');
+        if (vh) vh.innerHTML = '';
+        var ov = $('overlayLayer');
+        if (ov) ov.innerHTML = '';
+        clearStats();
+        updateFileInfo();
+        applyZoom();
+      }
+      aiStatus(S.source
+        ? tr('이미지가 준비되었습니다. AI로 벡터화를 누르세요.')
+        : tr('이미지를 먼저 넣어 주세요.'), '');
+      setStatus(tr('AI 대기'));
+    } else {
+      aiStop(true);
+      if (S.source) schedule(0);
+      else setStatus('대기');
+    }
+  }
+
+  /** 이미지 → 모델 입력(2048×2048 회색 패딩, 투명은 흰색 합성) JPEG data URL */
+  function aiDataUrl(size) {
+    if (!S.source) return null;
+    var src = S.source;
+    var side = size || 2048;
+    try {
+      var tmp = document.createElement('canvas');
+      tmp.width = src.width; tmp.height = src.height;
+      tmp.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(src.data), src.width, src.height), 0, 0);
+
+      var scale = Math.min(side / src.width, side / src.height);
+      var w = Math.max(1, Math.round(src.width * scale));
+      var h = Math.max(1, Math.round(src.height * scale));
+      var x = Math.round((side - w) / 2), y = Math.round((side - h) / 2);
+
+      var c = document.createElement('canvas');
+      c.width = side; c.height = side;
+      var ctx = c.getContext('2d');
+      ctx.fillStyle = 'rgb(127,127,127)';
+      ctx.fillRect(0, 0, side, side);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(x, y, w, h);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(tmp, x, y, w, h);
+      return c.toDataURL('image/jpeg', 0.95);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function aiModelUrl() {
+    return 'https://huggingface.co/baidu/Unlimited-SVG';
+  }
+
+  function aiErrHtml(title, detail) {
+    return '<b>' + title + '</b>' + (detail ? '<br>' + detail : '');
+  }
+
+  function aiExplain(e, provider) {
+    var c = AiEngine.classifyError(e);
+    var title = tr('AI 변환 실패'), detail = '';
+    if (c.code === 'cors' || c.code === 'unreachable') {
+      detail = provider === 'space'
+        ? tr('HF Space에 닿지 못했습니다. 네트워크와 Space 상태를 확인하고, 새 탭에서 Space를 열어 직접 변환해 보세요.')
+        : tr('브라우저가 서버를 부를 수 없습니다. vLLM 0.32부터 CORS 기본값이 닫혀 있으니 --allowed-origins에 이 페이지 출처를 넣고, 주소·포트를 확인하세요.');
+    } else if (c.code === 'auth') {
+      detail = tr('API 키가 거부되었습니다. 키를 확인하거나 비워 두세요.');
+    } else if (c.code === 'timeout') {
+      detail = tr('10분 안에 끝나지 않았습니다. 이미지를 줄이거나 temperature를 낮춰 다시 시도하세요.');
+    } else if (c.code === 'aborted') {
+      title = tr('AI 변환을 멈췄습니다');
+    } else if (c.code === 'queue') {
+      detail = provider === 'space'
+        ? tr('HF Space 대기열·할당량 때문에 멈췄습니다. 로그인 없이 쓰면 하루 2분 안팎입니다. 잠시 뒤 다시 시도하거나 내 서버를 연결하세요.')
+        : tr('서버가 요청을 거부했습니다(429). 잠시 뒤 다시 시도하세요.');
+    } else if (c.code === 'empty') {
+      detail = tr('모델이 빈 응답을 보냈습니다. 모델 이름과 서버 로그를 확인하세요.');
+    } else if (c.code === 'bad-svg') {
+      detail = tr('응답에 완성된 <svg>가 없습니다. max_tokens 30000과 temperature 0.1로 다시 시도하세요.');
+    } else if (c.code === 'http') {
+      detail = 'HTTP ' + (e.status || '?') + (e.detail ? ' · ' + String(e.detail).replace(/</g, '&lt;').slice(0, 180) : '');
+    } else {
+      detail = String(c.message || e).replace(/</g, '&lt;').slice(0, 200);
+    }
+    return { code: c.code, title: title, detail: detail };
+  }
+
+  function aiStop(silent) {
+    if (AI.controller) {
+      try { AI.controller.abort(); } catch (e) { /* noop */ }
+      AI.controller = null;
+    }
+    clearInterval(AI.timer);
+    AI.timer = null;
+    if (!silent && AI.running) aiStatus(tr('중지하는 중…'), '');
+  }
+
+  async function runAi() {
+    if (AI.running) return;
+    if (!S.source) { toast(tr('먼저 이미지를 넣어 주세요.')); return; }
+    var st = S.settings;
+    var provider = st.aiProvider === 'server' ? 'server' : 'space';
+    var url = String(st.aiUrl || '').trim();
+    if (provider === 'server' && !url) {
+      aiStatus(tr('서버 주소를 입력하세요. 예: http://127.0.0.1:10000'), 'bad');
+      var f = $('aiUrl');
+      if (f) f.focus();
+      return;
+    }
+
+    var dataUrl = aiDataUrl(2048);
+    if (!dataUrl) { toast(tr('이미지를 준비하지 못했습니다.')); return; }
+
+    AI.running = true;
+    AI.chars = 0;
+    AI.error = null;
+    AI.started = Date.now();
+    AI.controller = (typeof AbortController === 'function') ? new AbortController() : null;
+    var runBtn = $('aiRun'), stopBtn = $('aiStop'), fbBtn = $('aiFallback');
+    if (runBtn) runBtn.disabled = true;
+    if (stopBtn) stopBtn.hidden = false;
+    if (fbBtn) fbBtn.hidden = true;
+    setStatus(tr('AI 추론 중'), 'run');
+    progress(true);
+    aiStatus(tr('AI 생성 중') + ' · 0' + tr('초'), 'run');
+
+    clearInterval(AI.timer);
+    AI.timer = setInterval(function () {
+      var sec = Math.round((Date.now() - AI.started) / 1000);
+      aiStatus(tr('AI 생성 중') + ' · ' + sec + tr('초') + (AI.chars ? ' · ' + AI.chars + tr('자') : ''), 'run');
+    }, 500);
+
+    var onProgress = function (p) {
+      if (p && p.chars) AI.chars = p.chars;
+    };
+
+    try {
+      var res = provider === 'space'
+        ? await AiEngine.spaceGenerate(dataUrl, { temperature: Number(st.aiTemp), maxTokens: AiEngine.MAX_TOKENS, onProgress: onProgress, signal: AI.controller ? AI.controller.signal : null })
+        : await AiEngine.vectorizeServer(url, dataUrl, {
+          temperature: Number(st.aiTemp), key: AI.key, model: st.aiModel || AiEngine.MODEL_ID,
+          maxTokens: AiEngine.MAX_TOKENS, onProgress: onProgress,
+          signal: AI.controller ? AI.controller.signal : null
+        });
+
+      var svgText = AiEngine.extractSvg(res.text);
+      if (!svgText) {
+        var err = new Error('no svg');
+        err.code = 'bad-svg';
+        throw err;
+      }
+      var prep = SvgImport.prepare(svgText, { removeGray: st.aiRemoveGray !== false });
+      if (!prep.parsed || !prep.parsed.layers.length) {
+        var err2 = new Error('no layers');
+        err2.code = 'bad-svg';
+        throw err2;
+      }
+
+      var ms = Date.now() - AI.started;
+      var result = SvgImport.toResult(prep.parsed, {
+        ms: ms, chars: (res.text || '').length, modelMs: res.elapsed, removedGray: prep.removedGray
+      });
+      var lossless = SvgImport.isLossless(prep.parsed);
+      var display = lossless
+        ? SvgImport.buildSvg(prep.parsed, { title: 'AI vector artwork' })
+        : prep.svg;
+
+      S.result = result;
+      S.ai = {
+        parsed: prep.parsed, lossless: lossless, svg: display, via: res.via,
+        chars: (res.text || '').length, modelMs: res.elapsed, ms: ms,
+        removedGray: prep.removedGray, warnings: SvgImport.warningList(prep.parsed)
+      };
+      AI.last = S.ai;
+      S.out.svg = display;
+      if (lossless) {
+        applySvgOptimize();
+        if (S.optStats && S.optStats.saved <= 0) {
+          S.out.svg = display;
+          S.optStats = { before: display.length, after: display.length, saved: 0, savedPct: 0, layers: result.layers.length, merged: 0 };
+          var optNote = $('optSvgNote');
+          if (optNote) optNote.innerHTML = tr('이미 최소 상태입니다') + ' · ' + kb(display.length) + ' · ' + tr('레이어') + ' ' + result.layers.length + tr('개');
+        }
+      } else {
+        S.optStats = null;
+        var note = $('optSvgNote');
+        if (note) note.textContent = tr('AI 원본 구조를 그대로 둡니다(그라데이션·글자·스트로크 보존).');
+      }
+      S.out.eps = C.buildEPS(result, { cmyk: st.cmyk, title: 'vector artwork' });
+      S.out.pdf = C.buildPDF(result, { cmyk: st.cmyk, title: 'vector artwork' });
+      S.out.ai = S.out.pdf;
+
+      renderVector();
+      renderStats();
+      renderPalette();
+      renderSizes();
+      updateFileInfo();
+      applyZoom();
+
+      var secs = (ms / 1000).toFixed(1);
+      setStatus(tr('AI 완료') + ' · ' + secs + 's', 'done');
+      aiStatusHtml(
+        '<b>' + tr('AI 변환 완료') + '</b> · ' + secs + tr('초') + ' · ' +
+        (res.text || '').length.toLocaleString() + tr('자') + ' · ' + tr('레이어') + ' ' + result.layers.length + tr('개') +
+        (prep.removedGray ? ' · ' + tr('회색 여백 제거') : ''),
+        'ok'
+      );
+    } catch (err) {
+      AI.error = err;
+      var info = aiExplain(err, provider);
+      aiStatusHtml(aiErrHtml(info.title, info.detail), 'bad');
+      setStatus(tr(info.code === 'aborted' ? '중지됨' : 'AI 오류'));
+      if (fbBtn) fbBtn.hidden = false;
+      if (window.console) console.warn('[AI]', err);
+    } finally {
+      AI.running = false;
+      clearInterval(AI.timer);
+      AI.timer = null;
+      if (AI.controller) AI.controller = null;
+      if (runBtn) runBtn.disabled = false;
+      if (stopBtn) stopBtn.hidden = true;
+      progress(false);
+    }
+  }
+
+  /* ── AI 연결 테스트 ─────────────────────────────────── */
+  async function aiTest() {
+    var st = S.settings;
+    var el = $('aiTestState');
+    var url = String(st.aiUrl || '').trim();
+    if (!url) {
+      if (el) { el.className = 'ai-test is-bad'; el.textContent = tr('주소를 입력하세요'); }
+      return;
+    }
+    if (el) { el.className = 'ai-test'; el.textContent = tr('확인 중…'); }
+    try {
+      var r = await AiEngine.testConnection(url, AI.key);
+      if (el) {
+        el.className = 'ai-test is-ok';
+        el.textContent = tr('연결됨') + ' · ' + (r.models && r.models.length ? r.models[0] : r.via) + ' · ' + r.latency + 'ms';
+      }
+      if (r.models && r.models.length) {
+        var named = r.models.filter(function (m) { return /unlimited[-_ ]?svg/i.test(m); })[0];
+        if (!st.aiModel) {
+          st.aiModel = named || (r.models.length === 1 ? r.models[0] : '');
+          var mi = $('aiModel');
+          if (mi) mi.value = st.aiModel;
+          save();
+        }
+      }
+    } catch (e) {
+      var c = AiEngine.classifyError(e);
+      if (el) {
+        el.className = 'ai-test is-bad';
+        el.textContent = c.code === 'cors' || c.code === 'unreachable'
+          ? tr('닿지 않음(CORS/주소)')
+          : (c.code === 'auth' ? tr('키 거부됨') : tr('실패') + ' · ' + (e.status || c.code));
+      }
+    }
+  }
+
+  /* ── 상태 표시 ─────────────────────────────────────── */
+
+  /* ── 렌더링 ──────────────────────────────────────── */
   function renderOriginal() {
     var cv = $('origCanvas');
     if (!S.source) return;
@@ -336,6 +707,8 @@
   function decorate(svg) {
     var NS = 'http://www.w3.org/2000/svg';
     var w = S.result.width, h = S.result.height;
+    // AI 원본 구조(변형·그라데이션)를 그대로 보여 줄 때는 점을 찍지 않고 윤곽만 보여 준다
+    var aiPartial = S.result.engine === 'unlimited-svg' && S.ai && !S.ai.lossless;
     var layer = document.createElementNS(NS, 'g');
     layer.setAttribute('pointer-events', 'none');
     var r = Math.max(1.1, Math.min(w, h) / 400);
@@ -344,6 +717,7 @@
       p.setAttribute('stroke', '#C4B5FD');
       p.setAttribute('stroke-width', String(Math.max(0.5, r * 0.35)));
       p.setAttribute('stroke-opacity', '0.9');
+      if (aiPartial) return;
       var d = p.getAttribute('d') || '';
       var tokens = d.match(/[MLCZ]|-?\d*\.?\d+/g) || [];
       var i = 0, cmd = '';
@@ -378,30 +752,44 @@
   function renderStats() {
     var r = S.result;
     if (!r) return;
+    var isAiRes = r.engine === 'unlimited-svg';
     $('stAnchors').textContent = r.stats.anchors.toLocaleString();
     $('stPaths').textContent = r.stats.loops.toLocaleString();
     $('stSize').innerHTML = kb(S.out.svg.length) + '';
     var uniq = {};
     for (var ci = 0; ci < r.layers.length; ci++) uniq[r.layers[ci].hex] = 1;
     $('stColors').textContent = Object.keys(uniq).length;
-    var red = r.stats.reduction * 100;
-    $('stReduction').innerHTML = (red >= 99.95 ? '99.9' : red.toFixed(1)) + '<small>%</small>';
+    var lbl = $('stReductionLbl');
+    if (lbl) lbl.textContent = isAiRes ? tr('레이어') : tr('노드 감소');
+    if (isAiRes) {
+      $('stReduction').innerHTML = r.layers.length + '<small>' + tr('개') + '</small>';
+    } else {
+      var red = r.stats.reduction * 100;
+      $('stReduction').innerHTML = (red >= 99.95 ? '99.9' : red.toFixed(1)) + '<small>%</small>';
+    }
     $('stTime').innerHTML = r.stats.ms + '<small>ms</small>';
     var eb = $('engineBadge');
     if (eb) {
-      var vt = r.engine === 'vtracer';
-      var modeName = tr(r.stats.clustering === 'bw' ? '흑백' : (r.stats.mode === 'pixel' ? '픽셀' : (r.stats.mode === 'polygon' ? '직선' : '곡선')));
-      var colorInfo = r.strategy === 'palette'
-        ? tr('팔레트') + ' ' + r.stats.maxColors + tr('색')
-        : (r.stats.maxColors ? tr('최대') + ' ' + r.stats.maxColors + tr('색') : tr('풀컬러'));
-      eb.textContent = vt
-        ? 'VTracer WASM · ' + modeName + ' · ' + colorInfo +
-          (r.stats.supersample > 1 ? ' · ' + r.stats.supersample + '× ' + tr('슈퍼샘플') : '')
-        : (r.fallback === 'vtracer-complex' ? tr('자체 엔진 · 복잡도 자동 전환') : tr('자체 엔진') + (r.supersample > 1 ? ' · ' + r.supersample + '×' : ''));
-      eb.className = 'engine-badge' + (vt ? ' is-precise' : '');
-      eb.title = vt
-        ? 'VTracer ' + (r.engineVersion || '') + ' (MIT OR Apache-2.0) — ' + tr('브라우저 안에서만 실행')
-        : tr('내장 베지어 엔진 — 같은 브라우저 안에서 실행');
+      if (isAiRes) {
+        eb.textContent = 'Unlimited-SVG · ' + tr('AI 레이어') + ' · ' + Object.keys(uniq).length + tr('색') +
+          (S.ai && !S.ai.lossless ? ' · ' + tr('원본 구조') : '');
+        eb.className = 'engine-badge is-ai';
+        eb.title = 'baidu/Unlimited-SVG (MIT) — ' + tr('연결한 GPU 서버에서 실행') + ' · ' + aiModelUrl();
+      } else {
+        var vt = r.engine === 'vtracer';
+        var modeName = tr(r.stats.clustering === 'bw' ? '흑백' : (r.stats.mode === 'pixel' ? '픽셀' : (r.stats.mode === 'polygon' ? '직선' : '곡선')));
+        var colorInfo = r.strategy === 'palette'
+          ? tr('팔레트') + ' ' + r.stats.maxColors + tr('색')
+          : (r.stats.maxColors ? tr('최대') + ' ' + r.stats.maxColors + tr('색') : tr('풀컬러'));
+        eb.textContent = vt
+          ? 'VTracer WASM · ' + modeName + ' · ' + colorInfo +
+            (r.stats.supersample > 1 ? ' · ' + r.stats.supersample + '× ' + tr('슈퍼샘플') : '')
+          : (r.fallback === 'vtracer-complex' ? tr('자체 엔진 · 복잡도 자동 전환') : tr('자체 엔진') + (r.supersample > 1 ? ' · ' + r.supersample + '×' : ''));
+        eb.className = 'engine-badge' + (vt ? ' is-precise' : '');
+        eb.title = vt
+          ? 'VTracer ' + (r.engineVersion || '') + ' (MIT OR Apache-2.0) — ' + tr('브라우저 안에서만 실행')
+          : tr('내장 베지어 엔진 — 같은 브라우저 안에서 실행');
+      }
     }
   }
 
@@ -433,6 +821,14 @@
     $('palette2').innerHTML = html;
   }
 
+  function warningLabel(k) {
+    var map = {
+      gradient: '그라데이션', text: '글자', image: '이미지', stroke: '스트로크', 'stroke-only': '선',
+      opacity: '반투명', style: 'CSS', 'nested-svg': '중첩 SVG', clip: '마스크', 'no-fill': '면 없음', use: 'use'
+    };
+    return map[k] || k;
+  }
+
   function updateFileInfo() {
     var el = $('fileInfo');
     if (!S.source) { el.textContent = '아직 이미지가 없습니다.'; return; }
@@ -440,7 +836,16 @@
     var lines = [];
     lines.push('<b>' + (S.sourceName || 'image') + '</b>');
     lines.push(tr('원본') + ' ' + S.source.width + '×' + S.source.height + ' px');
-    if (r) {
+    if (r && r.engine === 'unlimited-svg') {
+      lines.push(tr('AI 작업') + ' ' + r.width + '×' + r.height + ' px');
+      lines.push(tr('모델') + ' Unlimited-SVG' +
+        (r.stats.modelMs ? ' · ' + (r.stats.modelMs / 1000).toFixed(1) + tr('초') : '') +
+        (r.stats.chars ? ' · ' + Number(r.stats.chars).toLocaleString() + tr('자') : ''));
+      if (S.ai && S.ai.removedGray) lines.push(tr('회색 여백 제거') + ' ' + S.ai.removedGray + tr('개'));
+      var uq = {};
+      for (var ai = 0; ai < r.layers.length; ai++) uq[r.layers[ai].hex] = 1;
+      lines.push(tr('레이어') + ' ' + r.layers.length + tr('개') + ' · ' + tr('색') + ' ' + Object.keys(uq).length);
+    } else if (r) {
       lines.push(tr('작업') + ' ' + r.width + '×' + r.height + ' px' + (r.stats.supersample > 1 ? ' · ' + r.stats.supersample + '× ' + tr('슈퍼샘플') : ''));
       if (r.stats.removedBackground) lines.push(tr('배경') + ' ' + r.stats.removedBackground.toLocaleString() + ' px ' + tr('제거'));
       lines.push(r.strategy === 'palette'
@@ -449,7 +854,11 @@
     }
     el.innerHTML = lines.join('<br>');
     var warn = '';
-    if (r && S.out.svg.length > 2 * 1024 * 1024) warn = tr('용량이 큽니다 — 색 단계·잡티 제거를 올리거나 작업 해상도를 낮추세요.');
+    if (r && r.engine === 'unlimited-svg') {
+      if (S.ai && !S.ai.lossless && S.ai.warnings && S.ai.warnings.length) {
+        warn = tr('EPS·PDF는 도형만 담습니다') + ' (' + S.ai.warnings.map(function (k) { return tr(warningLabel(k)); }).join(' · ') + tr('제외') + '). ' + tr('SVG 다운로드는 원본 구조 그대로입니다.');
+      }
+    } else if (r && S.out.svg.length > 2 * 1024 * 1024) warn = tr('용량이 큽니다 — 색 단계·잡티 제거를 올리거나 작업 해상도를 낮추세요.');
     else if (r && r.stats.anchors > 12000) warn = tr('노드가 많은 편입니다 — 곡선 단순화나 잡음 제거를 올리면 가벼워집니다.');
     else if (r && r.stats.usedColors > 96) warn = r.stats.usedColors + tr('색이 넘습니다. 인쇄용 로고라면 로고 모드가 가볍습니다.');
     var uniq2 = {};
@@ -692,6 +1101,45 @@
       p.classList.toggle('is-plain', !!st.plainBg);
     });
     setViewMode(st.viewMode);
+    syncAiControls();
+  }
+
+  function syncAiProvider() {
+    var server = S.settings.aiProvider === 'server';
+    var sp = $('aiSpaceBox'), sv = $('aiServerBox');
+    if (sp) sp.hidden = server;
+    if (sv) sv.hidden = !server;
+    Array.prototype.forEach.call(document.querySelectorAll('#aiProvider button'), function (b) {
+      b.classList.toggle('is-on', (b.dataset.provider === 'server') === server);
+    });
+  }
+
+  function syncAiControls() {
+    var st = S.settings;
+    if ($('aiUrl')) $('aiUrl').value = st.aiUrl || '';
+    if ($('aiModel')) $('aiModel').value = st.aiModel || '';
+    if ($('aiTemp')) $('aiTemp').value = String(st.aiTemp == null ? 0.1 : st.aiTemp);
+    if ($('aiTempVal')) $('aiTempVal').textContent = Number(st.aiTemp == null ? 0.1 : st.aiTemp).toFixed(2).replace(/0$/, '').replace(/\.$/, '');
+    Array.prototype.forEach.call(document.querySelectorAll('#aiTempPresets .chip'), function (c) {
+      c.classList.toggle('is-on', Math.abs(Number(c.dataset.temp) - Number(st.aiTemp)) < 0.001);
+    });
+    if ($('aiRemoveGray')) $('aiRemoveGray').checked = st.aiRemoveGray !== false;
+    syncAiProvider();
+  }
+
+  function legacyCopy(text, done) {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      if (done) done();
+    } catch (e) { /* noop */ }
   }
 
   function bind() {
@@ -856,6 +1304,94 @@
       });
     }
 
+    // 엔진 전환
+    Array.prototype.forEach.call(document.querySelectorAll('#engineSeg button'), function (b) {
+      b.addEventListener('click', function () {
+        if (b.dataset.engine === S.settings.engine) return;
+        var prev = S.settings.engine;
+        setEngine(b.dataset.engine);
+        toast(tr(b.dataset.engine === 'ai' ? 'AI 엔진으로 전환했습니다.' : 'VTracer 엔진으로 전환했습니다.'));
+        void prev;
+      });
+    });
+
+    // AI 연결 방식
+    Array.prototype.forEach.call(document.querySelectorAll('#aiProvider button'), function (b) {
+      b.addEventListener('click', function () {
+        S.settings.aiProvider = b.dataset.provider === 'server' ? 'server' : 'space';
+        save();
+        syncAiProvider();
+      });
+    });
+    var aiUrl = $('aiUrl');
+    if (aiUrl) aiUrl.addEventListener('input', function (e) { S.settings.aiUrl = e.target.value.trim(); save(); });
+    var aiModelInput = $('aiModel');
+    if (aiModelInput) aiModelInput.addEventListener('input', function (e) { S.settings.aiModel = e.target.value.trim(); save(); });
+    var aiKey = $('aiKey');
+    if (aiKey) aiKey.addEventListener('input', function (e) { AI.key = e.target.value.trim(); });
+    var aiTestBtn = $('aiTest');
+    if (aiTestBtn) aiTestBtn.addEventListener('click', aiTest);
+
+    var aiTemp = $('aiTemp');
+    if (aiTemp) {
+      aiTemp.addEventListener('input', function (e) {
+        S.settings.aiTemp = Number(e.target.value);
+        $('aiTempVal').textContent = S.settings.aiTemp.toFixed(2).replace(/0$/, '').replace(/\.$/, '');
+        Array.prototype.forEach.call(document.querySelectorAll('#aiTempPresets .chip'), function (c) {
+          c.classList.toggle('is-on', Math.abs(Number(c.dataset.temp) - S.settings.aiTemp) < 0.001);
+        });
+        save();
+      });
+    }
+    Array.prototype.forEach.call(document.querySelectorAll('#aiTempPresets .chip'), function (c) {
+      c.addEventListener('click', function () {
+        S.settings.aiTemp = Number(c.dataset.temp);
+        save();
+        syncAiControls();
+      });
+    });
+    var aiGray = $('aiRemoveGray');
+    if (aiGray) aiGray.addEventListener('change', function (e) { S.settings.aiRemoveGray = e.target.checked; save(); });
+
+    var aiRunBtn = $('aiRun');
+    if (aiRunBtn) aiRunBtn.addEventListener('click', runAi);
+    var aiStopBtn = $('aiStop');
+    if (aiStopBtn) aiStopBtn.addEventListener('click', function () { aiStop(false); });
+    var aiFb = $('aiFallback');
+    if (aiFb) {
+      aiFb.addEventListener('click', function () {
+        setEngine('vtracer');
+        toast(tr('VTracer로 바로 변환합니다.'));
+      });
+    }
+    var openSpace = $('openSpace');
+    if (openSpace) {
+      openSpace.addEventListener('click', function () {
+        try { window.open(AiEngine.SPACE_PAGE, '_blank', 'noopener'); } catch (e) { /* noop */ }
+      });
+    }
+    var trySpace = $('trySpace');
+    if (trySpace) {
+      trySpace.addEventListener('click', function () { S.settings.aiProvider = 'space'; save(); syncAiProvider(); runAi(); });
+    }
+
+    // 명령어 복사
+    Array.prototype.forEach.call(document.querySelectorAll('[data-copy]'), function (btn) {
+      btn.addEventListener('click', function () {
+        var pre = $(btn.dataset.copy);
+        if (!pre) return;
+        var text = pre.textContent;
+        var done = function () {
+          btn.textContent = tr('복사됨');
+          btn.classList.add('is-done');
+          setTimeout(function () { btn.textContent = tr('복사'); btn.classList.remove('is-done'); }, 1600);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(done, function () { legacyCopy(text, done); });
+        } else legacyCopy(text, done);
+      });
+    });
+
     // 리사이즈
     var rt = null;
     window.addEventListener('resize', function () {
@@ -894,6 +1430,7 @@
     syncScroll();
     syncControls();
     renderOriginal();
+    setEngine(S.settings.engine, { noSave: true, keepResult: true });
     // 첫 화면: 엠블럼 샘플로 바로 결과를 보여 준다 (저장된 설정은 유지)
     loadSample('emblem', false);
     // 정밀 엔진(VTracer WASM)은 900KB 라서 첫 페인트 뒤에 조용히 불러온다
@@ -911,6 +1448,7 @@
     get result() { return S.result; },
     get runs() { return S.runs || 0; },
     get zoom() { return S.zoom; },
+    get mode() { return S.settings.engine; },
     runNow: function () { clearTimeout(S.timer); run(); },
     loadSample: loadSample,
     setSource: function (data, name) { acceptImageData(data, name, null); },
@@ -922,6 +1460,13 @@
       applyPresetSettings(name);
       save(); syncControls(); schedule(0);
     },
+    setEngine: function (mode) { setEngine(mode); },
+    runAI: function () { return runAi(); },
+    aiTest: function () { return aiTest(); },
+    aiState: function () {
+      return { running: AI.running, error: AI.error ? (AI.error.code || AI.error.message) : null, last: AI.last };
+    },
+    aiStatus: function () { return ($('aiStatus') || {}).textContent || ''; },
     ready: true
   };
 

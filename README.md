@@ -5,7 +5,8 @@ AI(ChatGPT·미드저니·파이어플라이 등)로 만든 **로고·일러스�
 
 - 배경 자동 투명화 → 색상 양자화 → 잡티 제거 → 서브픽셀 윤곽 → 베지어 피팅 → 용량 최적화
 - 내보내기 4종: **SVG · EPS(PostScript Level 2) · AI(PDF 호환) · PDF 1.4**
-- **서버 없음.** 이미지는 브라우저 밖으로 나가지 않습니다. 빌드 도구도 없습니다.
+- **엔진 두 가지** — ⚡ **VTracer WASM**(브라우저 안, 즉시) · 🧠 **Unlimited-SVG AI**(GPU 서버, 레이어 추론). AI 모드를 쓰지 않으면 이미지는 브라우저 밖으로 나가지 않습니다.
+- 빌드 도구 없음. 정적 파일만으로 동작합니다.
 
 ```
 python3 -m http.server 8000     # 이 폴더에서
@@ -159,6 +160,89 @@ SVG 폭발(수 MB)을 막습니다. 화면에는 `잡티 필터 1 px(자동)`으
 
 ---
 
+### 2-4. Unlimited-SVG AI 모드 (선택)
+
+VTracer는 픽셀 윤곽을 따라 그립니다. **Unlimited-SVG**는 이미지를 보고 **레이어 구조를 다시 그립니다** —
+글자·도형을 의미 단위로 나누고 곡선을 사람이 그린 것처럼 만듭니다. Baidu가 2026-12-01 공개한
+3B MoE 모델(토큰당 0.5B 활성, **MIT**)로, 2048×2048 이미지를 1024 비전 토큰으로 압축해
+최대 30,000 토큰의 SVG를 만듭니다.
+
+가중치가 **6.67GB BF16**이라 브라우저에 올릴 수 없습니다. 두 가지 길만 지원합니다.
+
+| 연결 | 준비물 | 특징 |
+|---|---|---|
+| **HF Space** (기본) | 없음 | 공식 데모(ZeroGPU). 로그인 없이 쓰면 하루 2분 안팎, 긴 SVG는 GPU 테이크를 넘기면 자동으로 이어 그립니다 |
+| **내 PC · Colab** | 12GB+ GPU | vLLM(OpenAI 호환). 무료 Colab T4로 가능. 내 데이터가 내 서버에만 남음 |
+
+#### 서버 띄우기 (모델 카드 레시피)
+
+```bash
+uv venv .venv-svg-vllm --python 3.12
+uv pip install --python .venv-svg-vllm/bin/python \
+  vllm==0.33.0 torch==2.14.0 nvidia-cudnn-cu13==9.24.0.43 \
+  openai==3.60.0 pillow==13.0.0
+# vLLM의 DeepSeek-OCR 프로세서를 2048·무크롭으로 (모델이 학습한 입력과 같게)
+.venv-svg-vllm/bin/python - <<'PY'
+import re, sysconfig
+from pathlib import Path
+p = Path(sysconfig.get_path("purelib")) / "vllm/transformers_utils/processors/deepseek_ocr.py"
+s = p.read_text(encoding="utf-8")
+for name, value in {"BASE_SIZE": 2048, "IMAGE_SIZE": 2048, "CROP_MODE": False}.items():
+    s, n = re.subn(rf"^{name} = .+$", f"{name} = {value}", s, flags=re.M)
+    if n != 1:
+        raise SystemExit(f"Cannot configure {name}")
+p.write_text(s, encoding="utf-8")
+PY
+VLLM_CUDNN_LIB="$PWD/.venv-svg-vllm/lib/python3.12/site-packages/nvidia/cudnn/lib"
+LD_LIBRARY_PATH="$VLLM_CUDNN_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+CUDA_VISIBLE_DEVICES=0 VLLM_USE_V2_MODEL_RUNNER=0 TRITON_ALLOW_NON_CONSTEXPR_GLOBALS=1 \
+.venv-svg-vllm/bin/vllm serve baidu/Unlimited-SVG \
+  --served-model-name Unlimited-SVG --trust-remote-code \
+  --no-enable-prefix-caching --mm-processor-cache-gb 0 \
+  --limit-mm-per-prompt '{"image":1}' --max-model-len 32768 --max-num-seqs 1 \
+  --gpu-memory-utilization 0.8 \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}' \
+  --host 127.0.0.1 --port 10000 \
+  --allowed-origins '["https://marcj81.github.io"]'
+```
+
+**CORS 주의** — vLLM 0.32부터 브라우저 허용 출처 기본값이 닫혔습니다. `--allowed-origins`에
+이 페이지의 출처를 넣지 않으면 `curl`은 되는데 브라우저만 실패합니다. 로컬에서 열어 볼 때는
+`http://127.0.0.1:8000`도 추가하세요. `["*"]`는 어떤 사이트든 내 GPU를 쓸 수 있게 하므로 권하지 않습니다.
+
+밖에서 쓰려면 터널을 열고 그 https 주소를 서버 주소에 넣습니다.
+
+```bash
+cloudflared tunnel --url http://127.0.0.1:10000
+```
+
+#### 이 앱이 보내는 요청
+
+- `GET /v1/models` — 연결 테스트(모델 이름 확인)
+- `POST /v1/chat/completions` — OpenAI 호환 멀티모달. `image_url`에 data URL, 텍스트는 `<image> SVG:`
+- 없으면 `POST /vectorize` 로 폴백 — `{image, prompt, temperature, max_tokens}` → `{svg}` 또는 SVG 문자열
+
+이미지는 모델이 학습한 형식에 맞춰 보냅니다: **투명은 흰색에 합성 → 비율 유지 2048 리사이즈 →
+회색(127,127,127) 2048×2048 가운데 정렬**. 돌아온 SVG에서 전체를 덮는 회색 사각형(입력 패딩)은
+지우고 내용 경계로 `viewBox`를 자릅니다. 그 뒤 기존 뷰어·레이어·`optimize.js`·EPS/PDF 파이프라인에
+그대로 넣습니다.
+
+#### Temperature
+
+| 값 | 용도 |
+|---|---|
+| **0.1** (기본) | 로고·도면·차트·글자 — 직선과 좌표가 정확 |
+| **0.6** | 사진·일러스트 — 반복 루프를 피하고 스트로크가 자연스러움 |
+
+#### AI 결과가 VTracer와 다른 점
+
+- 레이어가 **면적 순으로 병합**되며, 글자·그라데이션·스트로크는 SVG에는 남지만
+  EPS/PDF는 면색 도형만 담을 수 있습니다. 그때 화면이 "EPS·PDF는 도형만 담습니다"라고 알려 줍니다.
+- 생성 자체가 10초~3분 걸립니다. 진행 글자 수와 경과 시간을 보여 주고, **중지**할 수 있습니다.
+- 실패하면 원인(CORS·키·대기열·시간 초과·빈 응답)과 함께 **⚡ VTracer로 즉시 변환** 버튼을 보여 줍니다.
+
+---
+
 ## 3. 내보내기 포맷
 
 | 포맷 | 내용 | 쓰는 곳 |
@@ -186,8 +270,10 @@ ai-vector-studio/
 ├── core.js             변환 엔진 (UMD: 브라우저 window.VectorCore / node require)
 ├── precision.js        변환 엔진 (VTracer WASM · 풀컬러/팔레트/픽셀/흑백)
 ├── engine/             VTracer 글루 + wasm base64 (외부 요청 없음, MIT/Apache-2.0)
+├── svg-import.js       AI가 뽑은 SVG → 레이어(result) 어댑터 · 회색 패딩 제거 · 경로 정규화
+├── ai-engine.js        Unlimited-SVG 클라이언트 (vLLM OpenAI 호환 · HF Space · 스트리밍)
 ├── samples.js          내장 샘플 4종 (코드로 그린 래스터, 90×41 미니 로고 포함)
-├── tools/              engine/ 재생성 스크립트 (배포 제외)
+├── tools/              engine/ 재생성 스크립트 + mock-unlimited-svg.py (테스트용 목 서버)
 ├── app.js              UI 배선·비교 뷰·내보내기
 ├── assets/fonts/       IBM Plex Sans KR (로컬)
 ├── favicon.svg
@@ -208,12 +294,16 @@ node -e "const D=require('./packages/design-ref-engine.js');console.log(D.toCSS(
 ## 5. 테스트
 
 ```bash
-# 엔진 (알고리즘·포맷·용량·보안) — 약 2초
+# 엔진 (알고리즘·포맷·용량·보안·AI 어댑터) — 약 2초
 node test.js
 
-# 실제 브라우저 (1440×900 / 390×844)
+# 실제 브라우저 (1440×900 / 390×844) — AI 모드는 목 vLLM을 자동으로 띄운다
 LD_LIBRARY_PATH=/workspace/scratch/chromelibs:/workspace/scratch/calc/libs \
   python3 uitest.py
+
+# GPU 없이 AI 모드 손으로 확인하기
+python3 tools/mock-unlimited-svg.py --port 8899
+# → 앱 AI 설정에 http://127.0.0.1:8899 · 모델 Unlimited-SVG
 ```
 
 `test.js` 는 다음을 확인합니다.
@@ -229,7 +319,9 @@ LD_LIBRARY_PATH=/workspace/scratch/chromelibs:/workspace/scratch/calc/libs \
 - PDF: xref 오프셋 · 스트림 Length · 연산자 · MediaBox · CMYK
 - 용량: 512px 2색 로고 SVG < 12KB, 앵커 < 250
 - 경계: 단색 · 완전 투명 · 1×1 · 0크기 · 투명 PNG
-- 보안: 민감정보 0건 · 실키 패턴 0건 · 외부 URL 0건 · fetch 0건
+- 보안: 민감정보 0건 · 실키 패턴 0건 · 문서화된 AI 주소 외 외부 URL 0건 · `fetch`는 `ai-engine.js`에만
+- AI 어댑터: H/V/S/Q/T/A 정규화 · 그룹 변환 좌표 · 회색 패딩 제거·경계 자르기 · fill-rule · 스크립트 제거
+- AI 클라이언트: 프롬프트 `<image> SVG:` · SSE 조립·진행 콜백 · 429/401/404 분기 · `/vectorize` 폴백
 
 `uitest.py` 는 실제 크롬에서 다음을 확인합니다.
 
@@ -240,6 +332,7 @@ LD_LIBRARY_PATH=/workspace/scratch/chromelibs:/workspace/scratch/calc/libs \
 - 100%/200%/400% 확대 비교 · 겹쳐보기 · 경로(노드) 보기
 - **SVG 를 실제로 래스터화해 원본과 픽셀 비교** (평균 오차 기준)
 - SVG/EPS/AI/PDF 다운로드 → 파일 헤더·구조·pypdf 파싱 검증
+- **AI 모드** — 연결 테스트 → 변환 → 레이어 3개 추출 → SVG/EPS/PDF 다운로드 → 글자 포함 원본 유지 → 중지 → 오류 후 원클릭 폴백 → HF Space 이어 그리기(2테이크)
 - C안 토큰(캔버스 #06070B · 글래스 .05/.11 · 바이올렛/민트 · 축소 투명도 폴백) · 모바일 레이아웃 · 라이트 모드 · 가이드 화면
 
 ---
@@ -268,6 +361,8 @@ LD_LIBRARY_PATH=/workspace/scratch/chromelibs:/workspace/scratch/calc/libs \
 - **아주 작은 글자** — 정밀 엔진은 90×41px 로고의 글자도 읽히게 살립니다. 다만 6px 이하 획은 원본에 정보가 없으므로 편집 프로그램에서 다시 입력하는 편이 좋습니다.
 - **반투명 그림자**는 불투명 색면이 됩니다.
 - CMYK 변환은 근사치입니다.
+- **AI 모드**는 서버가 필요합니다. HF Space는 로그인 없이 쓰면 하루 2분 안팎이라 큰 이미지는 중간에 끊길 수 있습니다.
+- AI가 돌려준 SVG에 그라데이션·글자·스트로크가 있으면 **SVG는 원본 구조 그대로** 씁니다. EPS/PDF는 면색 도형만 담을 수 있어 그 사실을 화면에 표시합니다.
 
 ---
 
