@@ -210,6 +210,11 @@ CUDA_VISIBLE_DEVICES=0 VLLM_USE_V2_MODEL_RUNNER=0 TRITON_ALLOW_NON_CONSTEXPR_GLO
 이 페이지의 출처를 넣지 않으면 `curl`은 되는데 브라우저만 실패합니다. 로컬에서 열어 볼 때는
 `http://127.0.0.1:8000`도 추가하세요. `["*"]`는 어떤 사이트든 내 GPU를 쓸 수 있게 하므로 권하지 않습니다.
 
+**사설망 보호(PNA)** — Chrome은 https 페이지(`https://marcj81.github.io/...`)가 `http://127.0.0.1:10000`을
+직접 부르는 것을 막습니다(`Permission was denied ... loopback address space`). 이때는 ① cloudflared https
+주소를 쓰거나 ② 이 앱을 로컬(`http://127.0.0.1:8000`)에서 열어 쓰세요. CORS와 별개인 브라우저 보안이라
+서버 헤더만으로는 풀리지 않습니다.
+
 밖에서 쓰려면 터널을 열고 그 https 주소를 서버 주소에 넣습니다.
 
 ```bash

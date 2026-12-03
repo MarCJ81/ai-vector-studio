@@ -664,7 +664,7 @@
       if (el) {
         el.className = 'ai-test is-bad';
         el.textContent = c.code === 'cors' || c.code === 'unreachable'
-          ? tr('닿지 않음(CORS/주소)')
+          ? tr('닿지 않음(보안/주소)')
           : (c.code === 'auth' ? tr('키 거부됨') : tr('실패') + ' · ' + (e.status || c.code));
       }
     }

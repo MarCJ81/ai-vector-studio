@@ -248,7 +248,7 @@
             <ol class="ai-steps">
               <li>vLLM을 켜고 모델을 올립니다(포트 10000).</li>
               <li>이 페이지의 출처를 CORS에 허용합니다. vLLM 0.32부터 기본이 닫혀 있어 <code>--allowed-origins</code>가 없으면 브라우저 호출이 막힙니다.</li>
-              <li>밖에서 쓸 때는 cloudflared 터널의 https 주소를 서버 주소에 넣습니다.</li>
+              <li>밖에서 쓸 때, 또는 배포된 https 페이지를 쓸 때는 cloudflared 터널의 https 주소를 서버 주소에 넣습니다. Chrome은 https 페이지에서 http://127.0.0.1 직접 호출을 사설망 보호(PNA)로 막습니다.</li>
             </ol>
             <div class="code">
               <button type="button" class="copy" data-copy="cmdServe">복사</button>
